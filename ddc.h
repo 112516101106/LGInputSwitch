@@ -8,15 +8,17 @@ typedef enum {
     LG_PROTO_LG_ALT_50 = 0, // dataAddr=0x50, VCP=0xF4 (LG proprietary: 0x90/0x91/0xD0/0xD1/0xD2)
     LG_PROTO_STD_60    = 1, // dataAddr=0x51, VCP=0x60 (MCCS standard: 0x11/0x12/0x0F/0x1B)
     LG_PROTO_LG_ALT_51 = 2, // dataAddr=0x51, VCP=0xF4 (fallback)
-    LG_PROTO_LG_AUTO   = 3, // Sends LG Alt 0x50/0xF4 then 0x51/0xF4
+    LG_PROTO_LG_AUTO   = 3, // Auto: LG EDID (GSM) -> 0x50+0x51/0xF4; other monitors -> MCCS 0x51/0x60
 } lg_ddc_protocol_t;
 
 typedef struct {
     bool found;
     bool is_mcdp29xx;
+    bool is_lg_vendor;
     uint32_t chip_addr; // 0xB7 for AppleDCPMCDP29XX HDMI, 0x37 for USB-C/DP
     int brightness;     // -1 if read failed
     int max_brightness;
+    char vendor_id[4];  // 3-letter EDID PNP ID (e.g. "GSM", "DEL", "BNQ")
     char display_name[128];
 } lg_ddc_info_t;
 

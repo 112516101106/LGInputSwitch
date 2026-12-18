@@ -9,7 +9,7 @@ Tested on **LG 27UP850K-W** (4K USB-C 90W PD + HDMI), **Mac mini M2** (built-in 
 - **Universal Apple Silicon DDC/CI Engine (`ddc.c` + `lgswitch` CLI)**
   - Uses `IOAVServiceCreateWithService` + `IOAVServiceReadI2C`/`WriteI2C` directly (no external dependencies).
   - Automatically detects `AppleDCPMCDP29XX` HDMI bridges (uses I2C chip address `0xB7` on Mac mini built-in HDMI and `0x37` on USB-C/DP).
-  - Supports **LG proprietary input switching** (`0x50/0xF4` + `0x51/0xF4`: `hdmi1`, `hdmi2`, `dp`, `usbc`, `usbc2`) and **standard MCCS `VCP 0x60`** for Dell/BenQ/ASUS/other DDC monitors.
+  - **Auto-detects monitor vendor via EDID PNP ID**: sends LG proprietary `0x50/0xF4` + `0x51/0xF4` for LG displays (`GSM`), standard MCCS `0x51/0x60` (`0x0F`=DP, `0x11`=HDMI1, `0x12`=HDMI2, `0x1B`=USB-C, `0x10`=DP2) for Dell/BenQ/ASUS/Samsung/other displays, and falls back to both if EDID is unreadable.
   - Sub-100ms fast-path switching (`~20ms` in-app, `~90ms` CLI).
 - **Menu Bar App (`LGInputSwitch.app`)**
   - **Global hotkeys** (Carbon `RegisterEventHotKey` + interactive hotkey recorder): switch input, quick dim/blackout overlay (brightness `0%` + black screen), Display Sleep (`pmset displaysleepnow` keeping USB-C 90W PD charging alive).

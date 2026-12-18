@@ -90,34 +90,56 @@ static bool try_read_vcp_on(IOAVServiceRef av, uint32_t chip_addr, uint8_t vcp, 
     return false;
 }
 
-static void extract_edid_name(IOAVServiceRef av, char *out_name, size_t out_size) {
-    snprintf(out_name, out_size, "External Display");
-    uint8_t edid[128] = {0};
-    if (IOAVServiceReadI2C(av, 0x50, 0x00, edid, sizeof(edid)) != kIOReturnSuccess) {
-        return;
+static bool read_edid_block(IOAVServiceRef av, uint8_t edid[128]) {
+    memset(edid, 0, 128);
+    if (IOAVServiceReadI2C(av, 0x50, 0x00, edid, 128) != kIOReturnSuccess) {
+        return false;
     }
-    // Check EDID header
     static const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-    if (memcmp(edid, hdr, 8) != 0) return;
+    return memcmp(edid, hdr, 8) == 0;
+}
 
-    // Scan 4 18-byte descriptor blocks (offsets 54, 72, 90, 108) for monitor name (0xFC)
-    for (int off = 54; off <= 108; off += 18) {
-        if (edid[off] == 0x00 && edid[off + 1] == 0x00 && edid[off + 2] == 0x00 && edid[off + 3] == 0xFC) {
-            char name[14] = {0};
-            memcpy(name, &edid[off + 5], 13);
-            for (int i = 12; i >= 0; i--) {
-                if (name[i] == '\n' || name[i] == '\r' || name[i] == ' ' || name[i] == '\0') {
-                    name[i] = '\0';
-                } else {
+static void decode_edid_vendor(const uint8_t edid[128], char out_vendor[4]) {
+    uint16_t mfg = ((uint16_t)edid[8] << 8) | edid[9];
+    out_vendor[0] = (char)('@' + ((mfg >> 10) & 0x1F));
+    out_vendor[1] = (char)('@' + ((mfg >> 5) & 0x1F));
+    out_vendor[2] = (char)('@' + (mfg & 0x1F));
+    out_vendor[3] = '\0';
+}
+
+// Returns 1 if LG (PNP "GSM"), 0 if confirmed non-LG monitor, -1 if EDID unreadable
+static int edid_detect_vendor_lg(IOAVServiceRef av, char *out_vendor, char *out_name, size_t out_name_size) {
+    if (out_name && out_name_size > 0) snprintf(out_name, out_name_size, "External Display");
+    if (out_vendor) out_vendor[0] = '\0';
+
+    uint8_t edid[128];
+    if (!read_edid_block(av, edid)) return -1;
+
+    char vendor[4] = {0};
+    decode_edid_vendor(edid, vendor);
+    if (out_vendor) memcpy(out_vendor, vendor, 4);
+
+    if (out_name && out_name_size > 0) {
+        for (int off = 54; off <= 108; off += 18) {
+            if (edid[off] == 0x00 && edid[off + 1] == 0x00 && edid[off + 2] == 0x00 && edid[off + 3] == 0xFC) {
+                char name[14] = {0};
+                memcpy(name, &edid[off + 5], 13);
+                for (int i = 12; i >= 0; i--) {
+                    if (name[i] == '\n' || name[i] == '\r' || name[i] == ' ' || name[i] == '\0') {
+                        name[i] = '\0';
+                    } else {
+                        break;
+                    }
+                }
+                if (name[0] != '\0') {
+                    snprintf(out_name, out_name_size, "%s", name);
                     break;
                 }
             }
-            if (name[0] != '\0') {
-                snprintf(out_name, out_size, "%s", name);
-                return;
-            }
         }
     }
+
+    return (strcmp(vendor, "GSM") == 0) ? 1 : 0;
 }
 
 static IOAVServiceRef open_external_av_service(bool *out_mcdp, uint32_t *out_chip) {
@@ -190,7 +212,7 @@ lg_ddc_info_t lg_ddc_probe(void) {
     info.found = true;
     info.is_mcdp29xx = is_mcdp;
     info.chip_addr = chip;
-    extract_edid_name(av, info.display_name, sizeof(info.display_name));
+    info.is_lg_vendor = (edid_detect_vendor_lg(av, info.vendor_id, info.display_name, sizeof(info.display_name)) == 1);
 
     int cur = -1, maxv = -1;
     if (try_read_vcp_on(av, chip, 0x10, &cur, &maxv)) {
@@ -271,42 +293,65 @@ bool lg_ddc_write_raw(uint8_t data_addr, uint8_t vcp, uint16_t value) {
     return ok;
 }
 
+static bool target_to_std60(const char *target, uint16_t *out_val) {
+    if (strcmp(target, "hdmi1") == 0)      { *out_val = 0x11; return true; }
+    if (strcmp(target, "hdmi2") == 0)      { *out_val = 0x12; return true; }
+    if (strcmp(target, "dp") == 0)         { *out_val = 0x0F; return true; }
+    if (strcmp(target, "usbc") == 0)       { *out_val = 0x1B; return true; }
+    if (strcmp(target, "usbc2") == 0)      { *out_val = 0x10; return true; } // DP-2 / Alt USB-C
+    return false;
+}
+
+static bool target_to_lgf4(const char *target, uint16_t *out_val) {
+    if (strcmp(target, "hdmi1") == 0)      { *out_val = 0x90; return true; }
+    if (strcmp(target, "hdmi2") == 0)      { *out_val = 0x91; return true; }
+    if (strcmp(target, "dp") == 0)         { *out_val = 0xD0; return true; }
+    if (strcmp(target, "usbc") == 0)       { *out_val = 0xD1; return true; }
+    if (strcmp(target, "usbc2") == 0)      { *out_val = 0xD2; return true; }
+    return false;
+}
+
 bool lg_ddc_switch_input(const char *target, lg_ddc_protocol_t proto) {
     if (!target) return false;
 
-    if (proto == LG_PROTO_STD_60) {
-        uint16_t val = 0;
-        if (strcmp(target, "hdmi1") == 0)      val = 0x11;
-        else if (strcmp(target, "hdmi2") == 0) val = 0x12;
-        else if (strcmp(target, "dp") == 0)    val = 0x0F;
-        else if (strcmp(target, "usbc") == 0 || strcmp(target, "usbc2") == 0) val = 0x1B;
-        else return false;
-        return lg_ddc_write_raw(0x51, 0x60, val);
+    uint16_t std_val = 0, lg_val = 0;
+    if (!target_to_std60(target, &std_val) || !target_to_lgf4(target, &lg_val)) {
+        return false;
     }
 
-    uint16_t val = 0;
-    if (strcmp(target, "hdmi1") == 0)      val = 0x90;
-    else if (strcmp(target, "hdmi2") == 0) val = 0x91;
-    else if (strcmp(target, "dp") == 0)    val = 0xD0;
-    else if (strcmp(target, "usbc") == 0)  val = 0xD1;
-    else if (strcmp(target, "usbc2") == 0) val = 0xD2;
-    else return false;
+    if (proto == LG_PROTO_STD_60) {
+        return lg_ddc_write_raw(0x51, 0x60, std_val);
+    }
 
     if (proto == LG_PROTO_LG_AUTO) {
         bool is_mcdp = false;
         uint32_t chip = 0x37;
         IOAVServiceRef av = open_external_av_service_fast(&is_mcdp, &chip);
         if (!av) return false;
-        // Send LG proprietary 0x50/0xF4 first (what LG 27UP850K uses for input switch), then 0x51/0xF4 on same handle
-        bool ok1 = write_vcp_on(av, chip, 0x50, 0xF4, val);
-        usleep(12000);
-        bool ok2 = write_vcp_on(av, chip, 0x51, 0xF4, val);
+        int is_lg = edid_detect_vendor_lg(av, NULL, NULL, 0);
+        bool ok = false;
+        if (is_lg == 1) {
+            // LG monitor (PNP "GSM"): send LG proprietary 0x50/0xF4 then 0x51/0xF4 on same handle
+            bool ok1 = write_vcp_on(av, chip, 0x50, 0xF4, lg_val);
+            usleep(12000);
+            bool ok2 = write_vcp_on(av, chip, 0x51, 0xF4, lg_val);
+            ok = ok1 || ok2;
+        } else if (is_lg == 0) {
+            // Non-LG monitor (Dell/BenQ/ASUS/Samsung/etc.): standard MCCS VCP 0x60
+            ok = write_vcp_on(av, chip, 0x51, 0x60, std_val);
+        } else {
+            // EDID unreadable: try LG 0x50/0xF4 then standard MCCS 0x51/0x60
+            bool ok1 = write_vcp_on(av, chip, 0x50, 0xF4, lg_val);
+            usleep(12000);
+            bool ok2 = write_vcp_on(av, chip, 0x51, 0x60, std_val);
+            ok = ok1 || ok2;
+        }
         CFRelease(av);
-        return ok1 || ok2;
+        return ok;
     }
 
     uint8_t addr = (proto == LG_PROTO_LG_ALT_51) ? 0x51 : 0x50;
-    return lg_ddc_write_raw(addr, 0xF4, val);
+    return lg_ddc_write_raw(addr, 0xF4, lg_val);
 }
 
 int lg_ddc_get_brightness(void) {

@@ -19,7 +19,12 @@ int main(int argc, char **argv) {
             printf("No external display IOAVService found.\n");
             return 1;
         }
-        printf("Display:    %s\n", info.display_name);
+        printf("Display:    %s", info.display_name);
+        if (info.vendor_id[0] != '\0') {
+            printf(" (PNP %s -> Auto: %s)", info.vendor_id,
+                   info.is_lg_vendor ? "LG 0xF4" : "Standard MCCS 0x60");
+        }
+        printf("\n");
         printf("Connection: %s (chip 0x%02X)\n",
                info.is_mcdp29xx ? "Built-in HDMI (AppleDCPMCDP29XX)" : "USB-C / DisplayPort",
                info.chip_addr);

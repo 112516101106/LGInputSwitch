@@ -50,9 +50,9 @@ private let allTargets: [(id: String, title: String)] = [
 ]
 
 private let allProtocols: [(val: Int, title: String)] = [
-    (Int(LG_PROTO_LG_AUTO.rawValue),   "LG 27UP850K Nhanh (0x50 + 0x51 / F4) — Khuyên dùng"),
+    (Int(LG_PROTO_LG_AUTO.rawValue),   "Auto (LG 0xF4 / Standard 0x60) — Khuyên dùng"),
     (Int(LG_PROTO_LG_ALT_50.rawValue), "LG Alt (0x50 / F4)"),
-    (Int(LG_PROTO_STD_60.rawValue),    "Standard (0x51 / 60)"),
+    (Int(LG_PROTO_STD_60.rawValue),    "Standard MCCS (0x51 / 60)"),
 ]
 
 enum HotkeySlot: UInt32, CaseIterable {
