@@ -1,0 +1,9 @@
+# Build artifacts
+LGInputSwitch.app/
+lgswitch
+*.o
+lan-mouse.orig
+
+# macOS clutter
+.DS_Store
+*.swp

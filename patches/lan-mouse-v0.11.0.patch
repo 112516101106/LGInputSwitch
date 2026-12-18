@@ -1,0 +1,243 @@
+diff --git a/input-capture/src/macos.rs b/input-capture/src/macos.rs
+index dc941b2..ebde0ab 100644
+--- a/input-capture/src/macos.rs
++++ b/input-capture/src/macos.rs
+@@ -34,7 +34,7 @@ use std::{
+ };
+ use tokio::sync::{
+     Mutex,
+-    mpsc::{self, Receiver, Sender},
++    mpsc::{self, Receiver, Sender, UnboundedSender},
+     oneshot,
+ };
+ 
+@@ -407,7 +407,7 @@ fn get_events(
+ 
+ fn create_event_tap<'a>(
+     client_state: Arc<Mutex<InputCaptureState>>,
+-    notify_tx: Sender<ProducerEvent>,
++    notify_tx: UnboundedSender<ProducerEvent>,
+     event_tx: Sender<(Position, CaptureEvent)>,
+ ) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
+     // Shared slot for the tap's mach port pointer. Stored as `usize`
+@@ -484,8 +484,9 @@ fn create_event_tap<'a>(
+                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
+                 state.current_pos = None;
+             }
++            drop(state);
+             notify_tx
+-                .blocking_send(ProducerEvent::EventTapDisabled)
++                .send(ProducerEvent::EventTapDisabled)
+                 .unwrap_or_else(|e| {
+                     log::error!("Failed to send notification: {e}");
+                 });
+@@ -523,17 +524,17 @@ fn create_event_tap<'a>(
+                     .start_capture(cg_ev, new_pos)
+                     .unwrap_or_else(|e| log::warn!("{e}"));
+                 res_events.push(CaptureEvent::Begin);
+-                notify_tx
+-                    .blocking_send(ProducerEvent::Grab(new_pos))
+-                    .expect("Failed to send notification");
++                let _ = notify_tx.send(ProducerEvent::Grab(new_pos));
+             }
+         }
+ 
++        // Release state lock before dispatching events; never block inside CGEventTap callback.
++        drop(state);
++
+         if let Some(pos) = capture_position {
+             res_events.iter().for_each(|e| {
+-                // error must be ignored, since the event channel
+-                // may already be closed when the InputCapture instance is dropped.
+-                let _ = event_tx.blocking_send((pos, *e));
++                // Non-blocking try_send prevents circular deadlock with _tap_task if network drops.
++                let _ = event_tx.try_send((pos, *e));
+             });
+             // Returning Drop should stop the event from being processed
+             // but core fundation still returns the event
+@@ -575,7 +576,7 @@ fn create_event_tap<'a>(
+ fn event_tap_thread(
+     client_state: Arc<Mutex<InputCaptureState>>,
+     event_tx: Sender<(Position, CaptureEvent)>,
+-    notify_tx: Sender<ProducerEvent>,
++    notify_tx: UnboundedSender<ProducerEvent>,
+     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
+     exit: oneshot::Sender<()>,
+ ) {
+@@ -617,7 +618,7 @@ fn event_tap_thread(
+         // Reclaim the leaked sender Box so we don't leak a tokio
+         // channel sender on every capture create/destroy cycle.
+         drop(Box::from_raw(
+-            display_user_info as *mut Sender<ProducerEvent>,
++            display_user_info as *mut UnboundedSender<ProducerEvent>,
+         ));
+     }
+ 
+@@ -643,15 +644,15 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
+     // that thread; the registration is removed before the box is
+     // freed. The callback only fires while the run loop is running
+     // on that thread, so we know the box is live here.
+-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
+-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
++    let sender = unsafe { &*(user_info as *const UnboundedSender<ProducerEvent>) };
++    if let Err(e) = sender.send(ProducerEvent::DisplayReconfigured) {
+         log::warn!("failed to notify display reconfiguration: {e}");
+     }
+ }
+ 
+ pub struct MacOSInputCapture {
+     event_rx: Receiver<(Position, CaptureEvent)>,
+-    notify_tx: Sender<ProducerEvent>,
++    notify_tx: UnboundedSender<ProducerEvent>,
+     run_loop: CFRunLoop,
+ }
+ 
+@@ -660,8 +661,8 @@ impl MacOSInputCapture {
+         request_macos_capture_permissions()?;
+ 
+         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
+-        let (event_tx, event_rx) = mpsc::channel(32);
+-        let (notify_tx, mut notify_rx) = mpsc::channel(32);
++        let (event_tx, event_rx) = mpsc::channel(1024);
++        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+         let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();
+ 
+@@ -672,6 +673,7 @@ impl MacOSInputCapture {
+         log::info!("Enabling CGEvent tap");
+         let event_tap_thread_state = state.clone();
+         let event_tap_notify = notify_tx.clone();
++        let producer_event_tx = event_tx.clone();
+         thread::spawn(move || {
+             event_tap_thread(
+                 event_tap_thread_state,
+@@ -692,10 +694,39 @@ impl MacOSInputCapture {
+                         let Some(producer_event) = producer_event else {
+                             break;
+                         };
+-                        let mut state = state.lock().await;
+-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
+-                            log::error!("Failed to handle producer event: {e}");
+-                        })
++                        let auto_grab_pos = match producer_event {
++                            ProducerEvent::Create(p) if std::path::Path::new("/tmp/lg_forwarding_remote").exists() => Some(p),
++                            _ => None,
++                        };
++                        let mut should_send_begin = None;
++                        {
++                            let mut state = state.lock().await;
++                            state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
++                                log::error!("Failed to handle producer event: {e}");
++                            });
++                            if let Some(p) = auto_grab_pos {
++                                if state.current_pos.is_none() {
++                                    let _ = state.update_bounds();
++                                    let mid_x = (state.bounds.xmin + state.bounds.xmax) * 0.5;
++                                    let mid_y = (state.bounds.ymin + state.bounds.ymax) * 0.5;
++                                    let enter_pt = match p {
++                                        Position::Left => CGPoint::new(state.bounds.xmin + 1.0, mid_y),
++                                        Position::Right => CGPoint::new(state.bounds.xmax - 1.0, mid_y),
++                                        Position::Top => CGPoint::new(mid_x, state.bounds.ymin + 1.0),
++                                        Position::Bottom => CGPoint::new(mid_x, state.bounds.ymax - 1.0),
++                                    };
++                                    state.enter_position = Some(enter_pt);
++                                    let _ = state.reset_cursor();
++                                    let _ = state.hide_cursor();
++                                    state.current_pos = Some(p);
++                                    should_send_begin = Some(p);
++                                }
++                            }
++                        }
++                        if let Some(p) = should_send_begin {
++                            log::info!("auto-grabbing capture for {p:?} via /tmp/lg_forwarding_remote");
++                            let _ = producer_event_tx.try_send((p, CaptureEvent::Begin));
++                        }
+                     }
+                     _ = &mut tap_exit_rx => break,
+                 }
+@@ -753,31 +784,20 @@ impl Drop for MacOSInputCapture {
+ #[async_trait]
+ impl Capture for MacOSInputCapture {
+     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
+-        let notify_tx = self.notify_tx.clone();
+-        tokio::task::spawn_local(async move {
+-            log::debug!("creating capture, {pos}");
+-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
+-            log::debug!("done !");
+-        });
++        log::debug!("creating capture, {pos}");
++        let _ = self.notify_tx.send(ProducerEvent::Create(pos));
+         Ok(())
+     }
+ 
+     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
+-        let notify_tx = self.notify_tx.clone();
+-        tokio::task::spawn_local(async move {
+-            log::debug!("destroying capture {pos}");
+-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
+-            log::debug!("done !");
+-        });
++        log::debug!("destroying capture {pos}");
++        let _ = self.notify_tx.send(ProducerEvent::Destroy(pos));
+         Ok(())
+     }
+ 
+     async fn release(&mut self) -> Result<(), CaptureError> {
+-        let notify_tx = self.notify_tx.clone();
+-        tokio::task::spawn_local(async move {
+-            log::debug!("notifying Release");
+-            let _ = notify_tx.send(ProducerEvent::Release).await;
+-        });
++        log::debug!("notifying Release");
++        let _ = self.notify_tx.send(ProducerEvent::Release);
+         Ok(())
+     }
+ 
+diff --git a/input-emulation/src/macos.rs b/input-emulation/src/macos.rs
+index 282bf5e..18183d7 100644
+--- a/input-emulation/src/macos.rs
++++ b/input-emulation/src/macos.rs
+@@ -278,6 +278,9 @@ fn clamp_to_screen_space(
+ 
+     let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
+     let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
++    if max_x - 1.0 < min_x || max_y - 1.0 < min_y || !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
++        return (current_x, current_y);
++    }
+ 
+     (
+         new_x.clamp(min_x, max_x - 1.),
+diff --git a/src/connect.rs b/src/connect.rs
+index cc067f7..81398ee 100644
+--- a/src/connect.rs
++++ b/src/connect.rs
+@@ -188,6 +188,8 @@ async fn connect_to_handle(
+         let (conn, addr) = match res {
+             Ok(c) => c,
+             Err(e) => {
++                // Back off briefly when network is unreachable to avoid tight retry spin
++                tokio::time::sleep(Duration::from_millis(500)).await;
+                 connecting.lock().await.remove(&handle);
+                 return Err(e);
+             }
+diff --git a/src/service.rs b/src/service.rs
+index d0772f6..16955d3 100644
+--- a/src/service.rs
++++ b/src/service.rs
+@@ -388,7 +388,7 @@ impl Service {
+     fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
+         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
+         self.next_trigger_handle += 1;
+-        self.capture.create(handle, pos, CaptureType::EnterOnly);
++        // Skip EnterOnly capture barrier so touching the incoming edge never auto-releases remote capture.
+         self.incoming_conns.insert(addr);
+         self.incoming_conn_info.insert(
+             handle,
+@@ -434,7 +434,6 @@ impl Service {
+             .iter()
+             .find(|(_, incoming)| incoming.addr == addr)
+             .map(|(k, _)| *k)?;
+-        self.capture.destroy(handle);
+         self.incoming_conns.remove(&addr);
+         self.incoming_conn_info
+             .remove(&handle)
