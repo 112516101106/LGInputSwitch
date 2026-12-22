@@ -248,6 +248,8 @@ final class ClamshellAwakeManager {
     private var powerRunLoopSource: CFRunLoopSource?
     private var displayAssertionID: IOPMAssertionID = 0
     private var systemAssertionID: IOPMAssertionID = 0
+    private var wasOnACPower: Bool = true
+    private var pendingBatterySleepWork: DispatchWorkItem?
     private(set) var lastPmsetOK: Bool = true
     private(set) var currentlyBlockingSleep: Bool = false
 
@@ -267,10 +269,65 @@ final class ClamshellAwakeManager {
         return pType == kIOPSACPowerValue
     }
 
+    var isLidClosed: Bool {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard svc != 0 else { return false }
+        defer { IOObjectRelease(svc) }
+        guard let prop = IORegistryEntryCreateCFProperty(svc, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return false
+        }
+        return (prop as? Bool) ?? false
+    }
+
+    var hasExternalDisplayOnline: Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+    }
+
+    private func isSystemSleepDisabled() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        proc.arguments = ["-g"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let text = String(data: data, encoding: .utf8) else { return false }
+            return text.range(of: #"SleepDisabled\s+1"#, options: .regularExpression) != nil
+        } catch {
+            return false
+        }
+    }
+
+    private func requestImmediateSystemSleep() {
+        let conn = IOPMFindPowerManagement(mach_port_t(MACH_PORT_NULL))
+        if conn != 0 {
+            let kr = IOPMSleepSystem(conn)
+            IOServiceClose(conn)
+            appLog("IOPMSleepSystem -> kr=\(kr)")
+            if kr == kIOReturnSuccess { return }
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        proc.arguments = ["sleepnow"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+        appLog("pmset sleepnow fallback -> status=\(proc.terminationStatus)")
+    }
+
     func startMonitoring() {
         guard hasInternalBattery, powerRunLoopSource == nil else { return }
+        wasOnACPower = isOnACPower
         if let src = IOPSNotificationCreateRunLoopSource(powerSourceCallback, nil)?.takeRetainedValue() {
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             powerRunLoopSource = src
         }
     }
@@ -327,9 +384,14 @@ final class ClamshellAwakeManager {
     @discardableResult
     func sync(enabled: Bool) -> Bool {
         guard hasInternalBattery else { return true }
-        let shouldBlock = enabled && isOnACPower
+        let onAC = isOnACPower
+        let transitionedToBattery = wasOnACPower && !onAC
+        wasOnACPower = onAC
+        let shouldBlock = enabled && onAC
 
         if shouldBlock {
+            pendingBatterySleepWork?.cancel()
+            pendingBatterySleepWork = nil
             let ok = runPmsetDisableSleep(true)
             lastPmsetOK = ok
             currentlyBlockingSleep = ok
@@ -337,20 +399,37 @@ final class ClamshellAwakeManager {
             return ok
         } else {
             setAssertions(active: false)
-            if currentlyBlockingSleep || !enabled {
-                let ok = runPmsetDisableSleep(false)
+            var ok = true
+            if currentlyBlockingSleep || !enabled || isSystemSleepDisabled() {
+                ok = runPmsetDisableSleep(false)
                 if ok { lastPmsetOK = true }
                 currentlyBlockingSleep = false
-                return ok
             }
-            return true
+            // Disabling `disablesleep` does NOT trigger sleep if the lid was already closed
+            // before unplugging AC (or if an app holds Video Wake Lock). Force sleep after a 2s grace check.
+            if enabled && transitionedToBattery && !hasExternalDisplayOnline {
+                pendingBatterySleepWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    self.pendingBatterySleepWork = nil
+                    guard !self.isOnACPower, self.isLidClosed, !self.hasExternalDisplayOnline else { return }
+                    _ = self.runPmsetDisableSleep(false)
+                    appLog("Unplugged on battery with lid closed & no external display -> sleeping now")
+                    self.requestImmediateSystemSleep()
+                }
+                pendingBatterySleepWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+            }
+            return ok
         }
     }
 
     func restoreNormalSleepOnQuit() {
         guard hasInternalBattery else { return }
+        pendingBatterySleepWork?.cancel()
+        pendingBatterySleepWork = nil
         setAssertions(active: false)
-        if currentlyBlockingSleep {
+        if currentlyBlockingSleep || isSystemSleepDisabled() {
             _ = runPmsetDisableSleep(false)
             currentlyBlockingSleep = false
         }
@@ -596,7 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         sharedDelegate = self
         NSApp.setActivationPolicy(.accessory)
-        appLog("App launched v2.1.4. AXTrusted=\(AXIsProcessTrusted()) hasBattery=\(clamshell.hasInternalBattery) optionEdge=\(optionEdgeEnabled) autoAWDL=\(autoDisableAWDLEnabled) clipSync=\(clipboardSyncEnabled) peer=\(lanMousePeerSSH)")
+        appLog("App launched v2.1.5. AXTrusted=\(AXIsProcessTrusted()) hasBattery=\(clamshell.hasInternalBattery) onAC=\(clamshell.isOnACPower) lidClosed=\(clamshell.isLidClosed) extDisp=\(clamshell.hasExternalDisplayOnline) optionEdge=\(optionEdgeEnabled) autoAWDL=\(autoDisableAWDLEnabled) clipSync=\(clipboardSyncEnabled) peer=\(lanMousePeerSSH)")
         clamshell.startMonitoring()
         if clamshellKeepAwakeEnabled {
             _ = clamshell.sync(enabled: true)

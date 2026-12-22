@@ -39,6 +39,9 @@ fi
 if /usr/bin/pmset -g 2>/dev/null | /usr/bin/grep -Eq "SleepDisabled[[:space:]]+1"; then
   if ! /usr/bin/pmset -g batt 2>/dev/null | /usr/bin/grep -q "AC Power"; then
     /usr/bin/pmset -a disablesleep 0
+    if /usr/sbin/ioreg -r -k AppleClamshellState -d 4 2>/dev/null | /usr/bin/grep -q '"AppleClamshellState" = Yes'; then
+      /usr/bin/pmset sleepnow 2>/dev/null || true
+    fi
   elif [ "$APP_ALIVE" -eq 0 ]; then
     /usr/bin/pmset -a disablesleep 0
   fi
